@@ -1,4 +1,3 @@
-"""All the settings of the project in one place."""
 from pathlib import Path
 
 # Folders
@@ -33,3 +32,4 @@ MAX_TAGS = 3                # how many THEMA tags one book can end up with
 TAGGER_MODEL = "KamilAin/bart-base-booksum"
 TRAIN_LIMIT = None          # how many books are used for the model (None = all)
 EPOCHS = 3                  # how many times the model goes over the training books
+MAX_INPUT = 512             # how much of the text the model reads, in tokens
