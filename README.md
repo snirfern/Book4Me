@@ -96,9 +96,49 @@ Code: `app/datasets/goodreads.py`, `app/utils/text_utils.py`
 
 ## Stage 3: Map user tags to THEMA
 
-Each tag is looked up in two steps:
-1. **Exact:** is the tag the full heading of a THEMA category? (`"fiction"` → `F Fiction`)
-2. **By meaning:** if there's no exact match, a sentence model (`all-MiniLM-L6-v2`) turns the tag and every THEMA heading into vectors and compares them. Matches that score **≥ 0.70** are kept, up to 3 per tag.
+### Two trees: one for words, one for meaning
+
+THEMA is loaded once, and two structures are built over the same 9,448 categories:
+
+```
+                     THEMA JSON (9,448 categories)
+                    /                            \
+     ① THEMA tree (words)                 ② Vector tree (meaning)
+     app/Thema/thema_tree.py              app/Thema/thema_vector_index.py
+
+     code → heading → concepts            code → vector (384 numbers)
+     "FBA" → "Modern and contemporary     "FBA" → [0.02, -0.11, 0.07, ...]
+             fiction: literary and
+             general"
+     + exact_index:    heading → codes    all vectors in one 9,448 × 384 table
+     + inverted_index: concept → codes    (same code order as tree ①)
+```
+
+**① The THEMA tree: stay with the official categories.**
+- Every answer we give must be a **real THEMA category**, with an official code and heading. We never make up categories like "chick lit".
+- It finds a tag by its **words**, which is fast and certain:
+  - `exact_index`: the whole heading → codes. `"fiction"` → `F`.
+  - `inverted_index`: each concept (a heading part between `/`) → the codes that hold it. `"comics"` → `FX`, `FY` and `YFZ` (for example *Fiction / Literature / Comics / …*).
+- Its weakness: users don't write official headings. `"contemporary fiction"`, `"sci fi"` and `"ya fantasy"` are not found by words.
+
+**② The vector tree: find the closest official category by meaning.**
+- The sentence model `all-MiniLM-L6-v2` turns every THEMA heading into a vector of 384 numbers. Texts with a similar meaning get similar vectors.
+- A user tag is turned into a vector the same way and compared with every category (cosine similarity, from 0 = unrelated to 1 = same meaning).
+- It finds categories that tree ① can't, like `"contemporary fiction"` → `FBA` (0.82). Its answers are still nodes of tree ①, because each vector belongs to a THEMA code.
+- Its weakness: it can be confidently wrong (for example *Songbooks* and *Chickasaw* for "best friends forever"). That's why we use the word tree first, and use meaning only when words fail.
+
+**In short:** tree ① makes sure we only use **official THEMA categories**, and tree ② makes sure we can **understand the free text** users write.
+
+### How a tag is matched
+
+Each tag goes through these steps, and stops at the first one that works:
+
+1. **Exact heading** (tree ①): the tag is a full heading → that category. `"fiction"` → `F Fiction`.
+2. **Concept in the tree** (tree ① picks, tree ② ranks): the tag is a concept of one or more categories → those categories, ranked by meaning, top 3.
+3. **By meaning only** (tree ②): compare with all 9,448 categories and take the closest 3, but keep a match only if:
+   - its score is **≥ 0.70** (`SEMANTIC_THRESHOLD`), and
+   - it's within 30% of the best score (so weak runners-up are dropped).
+4. **Nothing found:** the tag is dropped (`"to read"`, `"owned"`).
 
 What happened to the *Good Harbor* tags:
 
@@ -123,7 +163,26 @@ Best Friends Forever,3,Fiction | Songbooks | Chickasaw     ← a bad match: nois
 **Size:** of 4,647 books, 2,996 got 3 tags, 222 got 2, 328 got 1, and 1,101 got none.
 
 Code: `app/Thema/thema_tree.py`, `app/Thema/thema_vector_index.py`
-(The THEMA vectors are computed once and saved in `thema_vectors.npz`.)
+
+### Cache: don't compute the same thing twice
+
+Turning text into vectors and downloading files are the slowest parts of a run. Each one is saved the first time and reused after that:
+
+| What | Saved where | First run | Next runs |
+|---|---|---|---|
+| THEMA and Goodreads files | `data/` | Downloaded (Goodreads is about 2 GB) | The file exists, so the download is skipped |
+| Sentence model (`all-MiniLM-L6-v2`) | `model_cache/all-MiniLM-L6-v2/` | Downloaded from Hugging Face | Loaded from disk, no internet needed |
+| **Vectors of all 9,448 THEMA headings** | `app/Thema/thema_vectors.npz` | Encoded and saved (about 14 MB) | Loaded instantly, with no encoding |
+| Vectors of user tags | Memory (`term_vectors`) | Each **unique** tag is encoded once, in batches of 256 | Reused for every book that has the same tag |
+| Match results | Memory (`cache`) | Computed once per tag | The same tag on another book uses the saved answer |
+| Trained tagger | `model_cache/bart-base-booksum-thema/` | Downloaded, trained and saved | Loaded from the folder instead of the original model |
+
+How the code makes sure a cache is safe to use:
+- **THEMA vectors carry a fingerprint:** an MD5 hash of all the headings is saved next to the vectors. If THEMA changes (for example a new version with new headings), the fingerprint doesn't match, so the vectors are rebuilt automatically.
+- **Unique tags first:** thousands of books share tags like `fiction`. `find_many()` collects the unique tags from all books and encodes them in one batch, instead of once per book.
+- **Half-saved folders are ignored:** a model folder is used only if its main file is there (`modules.json` or `config.json`). A download that stopped half way doesn't break the next run.
+
+To force a rebuild, delete the file or folder. For example, delete `thema_vectors.npz` to encode THEMA again, or `model_cache/bart-base-booksum-thema/` to train from the original model.
 
 ## Stage 4: Build examples
 
