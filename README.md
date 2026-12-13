@@ -7,6 +7,18 @@ THEMA is the standard subject list that publishers use.
 "ya-fantasy" or "manga". We turn those messy tags into clean THEMA categories,
 then use them to teach a model to tag books from their description alone.
 
+## Useful links
+
+**THEMA**
+- 🌳 **[Interactive THEMA tree](https://ns.editeur.org/thema/en)**: browse and search every category. Start here.
+  Each category has its own page, for example [`FBA`](https://ns.editeur.org/thema/en/FBA), which shows its parents and children.
+- [THEMA v1.7 as JSON](https://www.editeur.org/files/Thema/1.7/en/20261020_Thema_v1.7_en.json) (the file we download) and [as Excel](https://www.editeur.org/files/Thema/1.7/en/20261020_Thema_v1.7_en.xlsx), which is easier to read.
+
+**Data and models**
+- [Goodreads Book Graph datasets (UCSD)](https://cseweb.ucsd.edu/~jmcauley/datasets/goodreads.html): where the book data comes from. For academic use only.
+- [all-MiniLM-L6-v2](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2): the model we use to match tags by meaning (Stage 3).
+- [KamilAin/bart-base-booksum](https://huggingface.co/KamilAin/bart-base-booksum): the model we train to write tags (Part 2).
+
 The README has two parts:
 - **Part 1: The data.** What the data looks like after each stage, with real examples.
 - **Part 2: Machine learning.** How the model learns and how we measure it.
@@ -24,7 +36,9 @@ The examples below are real. We follow one book, *Good Harbor*, through every st
 
 ## Stage 1: Raw data
 
-**THEMA:** 9,448 categories. Each one has a code and a heading. Headings with a `/` are split into separate "concepts":
+**THEMA:** 9,448 categories arranged as a tree. Each one has a code and a heading.
+A longer code is a narrower category: [`F`](https://ns.editeur.org/thema/en/F) Fiction → [`FB`](https://ns.editeur.org/thema/en/FB) Fiction: literary / general → [`FBA`](https://ns.editeur.org/thema/en/FBA) Modern and contemporary fiction.
+Headings with a `/` are split into separate "concepts":
 
 ```python
 {"code": "F",   "heading": "Fiction"}
@@ -91,8 +105,8 @@ What happened to the *Good Harbor* tags:
 | User tag | Count | Result |
 |---|---:|---|
 | `to read` | 2634 | no match, dropped (it isn't a subject) |
-| `fiction` | 160 | exact match → **Fiction** |
-| `contemporary fiction` | 25 | by meaning → **Modern and contemporary fiction** (0.82), **Contemporary lifestyle fiction** (0.79), Fiction (0.77) |
+| `fiction` | 160 | exact match → **[Fiction](https://ns.editeur.org/thema/en/F)** (`F`) |
+| `contemporary fiction` | 25 | by meaning → **[Modern and contemporary fiction](https://ns.editeur.org/thema/en/FBA)** (`FBA`, 0.82), **[Contemporary lifestyle fiction](https://ns.editeur.org/thema/en/FQ)** (`FQ`, 0.79), Fiction (0.77) |
 | `chick lit`, `friendship`, `book club` | … | no match above 0.70, dropped |
 
 The counts behind each category are added up, and the book keeps its **top 3** categories (`MAX_TAGS`).

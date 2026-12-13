@@ -5,6 +5,10 @@ import urllib.request
 
 from app.config import GOODREADS_DATA_URL, THEMA_JSON_URL
 
+opener = urllib.request.build_opener()
+opener.addheaders = [("User-Agent", "Mozilla/5.0")]
+urllib.request.install_opener(opener)
+
 BAR_WIDTH = 30       # how many characters wide the progress bar is
 last_shown = -1      # the last percent printed, so the same line is not printed twice
 
