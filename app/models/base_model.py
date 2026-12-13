@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 
+import pandas as pd
 from sklearn.metrics import multilabel_confusion_matrix, precision_recall_fscore_support
 from sklearn.preprocessing import MultiLabelBinarizer
 
@@ -34,15 +35,15 @@ class BaseModel(ABC):
 
         Each example is a text and the list of its correct answers. The model
         answers each text, and its answers are compared with the correct ones
-        using the scikit-learn library. It prints and returns:
-          precision        - of the answers the model gave, how many were correct
-          recall           - of the correct answers, how many the model gave
-          f1               - one number that combines the two (1 is perfect)
-          confusion_matrix - how many answers were right and wrong, as
-                             [[true_no, false_yes], [false_no, true_yes]]
-          made_up          - the share of answers that are not in `allowed`
-                             (only counted if the list `allowed` is given)
-        The numbers are averages over all examples.
+        using the scikit-learn library. It prints two tables and returns the
+        numbers in them:
+          precision - of the answers the model gave, how many were correct
+          recall    - of the correct answers, how many the model gave
+          f1        - one number that combines the two (1 is perfect)
+          made up   - the share of answers that are not in `allowed`
+                      (only counted if the list `allowed` is given)
+          and a confusion matrix: how many answers were right and wrong
+        The first three are averages over all examples.
         """
         correct = [list(answers) for _, answers in test_examples]
         given = [list(self.predict(text)) for text, _ in test_examples]
@@ -64,14 +65,37 @@ class BaseModel(ABC):
             "precision": float(precision),
             "recall": float(recall),
             "f1": float(f1),
-            "confusion_matrix": matrix.tolist(),
         }
         if allowed is not None:
             given_total = sum(len(answers) for answers in given)
-            made_up = sum(1 for answers in given for answer in answers if answer not in set(allowed))
-            results["made_up"] = made_up / given_total if given_total else 0.0
+            made_up = sum(1 for answers in given
+                          for answer in answers if answer not in set(allowed))
+            results["made up"] = made_up / given_total if given_total else 0.0
 
-        print("Test results: " + " | ".join(
-            f"{key} {value:.3f}" if isinstance(value, float) else f"{key} {value}"
-            for key, value in results.items()))
+        self.print_results(results, matrix)
+        results["confusion_matrix"] = matrix.tolist()
         return results
+
+    def print_results(self, results, matrix):
+        """Shows the numbers as two tables."""
+        scores = pd.DataFrame([results])
+        for column in scores.columns:
+            if column != "examples":
+                scores[column] = scores[column].round(3)
+
+        # Every answer of every example counts once here: the model either
+        # wrote it or not, and it either belonged there or not.
+        (true_no, false_yes), (false_no, true_yes) = matrix
+        confusion = pd.DataFrame(
+            [[true_no, false_yes], [false_no, true_yes]],
+            index=["should not be there", "should be there"],
+            columns=["model left it out", "model wrote it"],
+        )
+
+        print("\nTest results")
+        print(scores.to_string(index=False))
+
+        print("\nAnswers one by one")
+        print(confusion.to_string())
+        print(f"\n  right: {true_yes:,} of the {true_yes + false_no:,} answers that should be there")
+        print(f"  wrong: {false_yes:,} answers the model wrote that do not belong")
