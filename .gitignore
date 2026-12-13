@@ -1,0 +1,11 @@
+/data/*
+!/data/.gitkeep
+/model_cache/
+/models/
+.venv/
+venv/
+.idea/
+__pycache__/
+*.py[cod]
+*.npz
+.ipynb_checkpoints/

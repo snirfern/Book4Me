@@ -1,0 +1,8 @@
+pandas>=2.2,<3
+tqdm>=4.66,<5
+curl_cffi>=0.7,<1
+sentence-transformers>=3.0,<6
+torch>=2.2,<3
+transformers>=4.40,<6
+scikit-learn>=1.4,<2
+matplotlib>=3.8,<4
