@@ -97,5 +97,3 @@ class BaseModel(ABC):
 
         print("\nAnswers one by one")
         print(confusion.to_string())
-        print(f"\n  right: {true_yes:,} of the {true_yes + false_no:,} answers that should be there")
-        print(f"  wrong: {false_yes:,} answers the model wrote that do not belong")

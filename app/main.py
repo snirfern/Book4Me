@@ -1,6 +1,7 @@
 from app.config import (
     DATA_DIR,
     EPOCHS,
+    MAX_INPUT,
     MAX_RECORDS,
     MAX_TAGS,
     SAMPLE_SIZE,
@@ -16,7 +17,7 @@ from app.utils.data_utils import split_data
 
 def main(sample_size=SAMPLE_SIZE, max_records=MAX_RECORDS, max_tags=MAX_TAGS,
          threshold=SEMANTIC_THRESHOLD, model_name=TAGGER_MODEL,
-         train_limit=TRAIN_LIMIT, epochs=EPOCHS):
+         max_input=MAX_INPUT, train_limit=TRAIN_LIMIT, epochs=EPOCHS):
     """
     Runs everything: reads the books, gives them THEMA tags, saves the report,
     then teaches the model and tests it.
@@ -28,6 +29,7 @@ def main(sample_size=SAMPLE_SIZE, max_records=MAX_RECORDS, max_tags=MAX_TAGS,
         max_tags    - how many THEMA tags one book can end up with
         threshold   - how close in meaning a tag and a category must be
         model_name  - which model to teach
+        max_input   - how much of the text it reads, in tokens
         train_limit - how many books the model uses (None = all of them)
         epochs      - how many times the model goes over the training books
 
@@ -52,7 +54,7 @@ def main(sample_size=SAMPLE_SIZE, max_records=MAX_RECORDS, max_tags=MAX_TAGS,
     train, validation, test = split_data(examples, limit=train_limit)
     print(f"Books: {len(train):,} train | {len(validation):,} validation | {len(test):,} test")
 
-    tagger = Tagger(model_name)
+    tagger = Tagger(model_name, max_input=max_input)
     tagger.train(train, validation, epochs=epochs)
 
     allowed = {node["heading"] for node in preparation.thema.nodes.values()}
