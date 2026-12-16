@@ -193,10 +193,15 @@ class ThemaVectorIndex:
             scores, best = self.ann.search(queries, top_k)
             return best, scores
 
-        # No ANN: compare with every category.
-        all_scores = queries @ self.vectors.T
-        best = np.argsort(all_scores, axis=1)[:, ::-1][:, :top_k]
-        return best, np.take_along_axis(all_scores, best, axis=1)
+        # No ANN: compare with every category, a chunk of queries at a time,
+        # so the scores table (queries x categories) never fills the memory.
+        bests, scores = [], []
+        for start in range(0, len(queries), 1024):
+            chunk = queries[start:start + 1024] @ self.vectors.T
+            best = np.argsort(chunk, axis=1)[:, ::-1][:, :top_k]
+            bests.append(best)
+            scores.append(np.take_along_axis(chunk, best, axis=1))
+        return np.vstack(bests), np.vstack(scores)
 
     # Turns one row of a search into a list of results.
     def row_results(self, best, scores):
