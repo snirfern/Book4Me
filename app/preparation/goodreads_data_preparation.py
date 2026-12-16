@@ -4,17 +4,16 @@ from typing import Any
 from app.Thema import ThemaTree
 from app.Thema.thema_vector_index import ThemaVectorIndex
 from app.config import (
-    DATA_DIR,
     GOODREADS_FILE,
     MAX_RECORDS,
     MAX_TAGS,
     SAMPLE_SIZE,
     SEMANTIC_THRESHOLD,
 )
-from app.data_exploration.data_exploration import DataExploration
 from app.preparation.base_data_preparation import BaseDataPreparation
 from app.preparation.data_loader import download_goodreads, load_goodreads_sample
 from app.datasets.goodreads import GoodreadsDataset
+from app.utils.text_utils import normalize
 
 
 class GoodreadsDataPreparation(BaseDataPreparation):
@@ -39,15 +38,15 @@ class GoodreadsDataPreparation(BaseDataPreparation):
         self.sample_size = sample_size
         self.max_records = max_records
 
-        self.dataset = GoodreadsDataset(min_count=2)
+        self.dataset = GoodreadsDataset()
+        self.min_count = 2   # a book tagged this many times or less is dropped
         self.thema = ThemaTree()
         self.index = ThemaVectorIndex(
             self.thema, min_score=threshold, max_results=max_tags)
         print(f"Loaded THEMA: {len(self.thema.nodes):,} entries")
 
-    # Downloads the Goodreads file if needed, reads a sample of it and cleans it.
+    # Downloads the Goodreads file if needed and reads a sample of it, as it is.
     def load_records(self) -> list[Any]:
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
         download_goodreads(GOODREADS_FILE)
         records = load_goodreads_sample(GOODREADS_FILE, sample_size=self.sample_size)
 
@@ -57,73 +56,120 @@ class GoodreadsDataPreparation(BaseDataPreparation):
                 f"No books could be read from {GOODREADS_FILE}. The file is "
                 f"missing, empty or only partly downloaded: delete it and run again."
             )
-        self.explore(records)
-
-        total_before = len(records)
-        records = self.dataset.clean(records)
-        dropped = total_before - len(records)
-        print(f"Dropped: {dropped:,} ({dropped / total_before * 100:.2f}%)")
-        self.explore(records)
         return records
 
-    # Prints basic facts about the books.
-    def explore(self, records: list[Any], top: int = 50) -> None:
-        eda = DataExploration(self.dataset, records)
-        print(f"Total records: {len(records):,}")
-        print(f"Missing values:\n{eda.missing_values()}")
-        for name, freq in eda.frequencies().items():
-            print(f"{name}: {len(freq):,} unique\n{freq.head(top)}")
+    # Step 2: cleans the books: merges their tags, then drops the books with nothing to learn from.
+    def clean_records(self, records: list[Any]) -> list[Any]:
+        total = len(records)
+        records = self.drop_empty(records, ["description", "tags"])
+        records = self.merge_tags(records)
+        print(f"Cleaning kept {len(records):,} of {total:,} books")
+        return records
+
+    # Normalizes the tag names and merges the same ones: "Sci-Fi" (1 user) and "sci_fi"
+    # (1 user) both become "sci fi" (2 users). Names that are only a number are dropped.
+    # Then drops the books tagged min_count (2) times or less in all, and keeps only the tag names.
+    def merge_tags(self, records: list[Any]) -> list[Any]:
+        for record in records:
+            merged = {}
+            for tag in record.tags:
+                name = normalize(tag["name"])
+                if name and not name.isdigit():
+                    merged[name] = merged.get(name, 0) + tag["count"]
+            record.tags = [{"name": name, "count": count} for name, count in merged.items()]
+
+        records = [r for r in records if sum(t["count"] for t in r.tags) > self.min_count]
+        for record in records:
+            record.tags = [{"name": tag["name"]} for tag in record.tags]
+        return records
+
+    # Drops the records that are empty in one of the given fields, e.g. ["description", "tags"].
+    def drop_empty(self, records: list[Any], fields: list[str]) -> list[Any]:
+        return [r for r in records if all(getattr(r, field) for field in fields)]
 
     def build_records(self, records: list[Any]) -> list[Any]:
         """
-        Replaces the tags of the books with THEMA categories.
-        Returns NEW books whose tags are THEMA categories, at most
-        `max_results` (3) per book. The given books are not changed.
+        Replaces the tags of the books with THEMA categories, one record per tag.
+        Returns NEW records. The given books are not changed.
 
-        A tag that is exactly the name of a THEMA category becomes that
-        category. Every other tag is sent to the index, which finds the
-        closest categories by meaning. The counts of tags that lead to the
-        same category are added up, and the most common categories are kept.
+        Every tag a user gave a book becomes its own record: the same book,
+        with the THEMA categories of that one tag. So a book with 3 tags
+        appears 3 times. Tags with no THEMA category are left out.
+
+        Every tag is replaced by the THEMA categories most similar to it,
+        at most `max_results` (3):
+          - exactly the name of a category: that category
+          - found by words in the tree: the closest of those categories
+          - found in none: the closest categories by meaning (vector index),
+            above the threshold
+
+        It runs in 3 steps:
+          1. Every tag name of all the books that is exactly a THEMA heading
+             gets its code (the vector index is not used).
+          2. All the other tag names are sent to the index together, which
+             finds their codes by words in the tree, else by meaning.
+          3. Every (book, tag) becomes a record whose tags are the headings of
+             that tag's codes. "source" keeps the tag the user wrote.
+
+        Example:
+            In:   BookRecord(title="The Hobbit",
+                             tags=[{"name": "fantasy"},
+                                   {"name": "high fantasy"},
+                                   {"name": "to read"}])
+
+            1.    "fantasy" is exactly the heading "Fantasy":
+                  codes_of = {"fantasy": ["FM"]}
+            2.    "high fantasy" and "to read" go to the index:
+                  codes_of = {"fantasy":      ["FM"],
+                              "high fantasy": ["FMB"],   # a "/" part of FMB's heading
+                              "to read":      []}        # nothing close enough
+            3.    one record per tag that has codes:
+
+            Out:  BookRecord(title="The Hobbit",
+                             tags=[{"name": "Fantasy", "source": "fantasy"}])
+                  BookRecord(title="The Hobbit",
+                             tags=[{"name": "Epic fantasy / high fantasy",
+                                    "source": "high fantasy"}])
         """
-        if self.max_records:
-            records = records[:self.max_records]
-            print(f"Giving THEMA tags to {len(records):,} books")
+        records = records[:self.max_records]
+        print(f"Giving THEMA tags to {len(records):,} books")
 
-        no_exact = {
-            tag["name"]
-            for record in records
-            for tag in record.tags
-            if not self.thema.find_exact_match(tag["name"])
-        }
-        by_meaning = self.index.find_many(no_exact)
+        # 1. Exact matches in the THEMA tree: final, the index is not used.
+        # → [{"code": "FL", "heading": "Science fiction", "concepts": ["science fiction"]}]
+        names = {tag["name"] for record in records for tag in record.tags}
+        codes_of = {}
+        for name in names:
+            exact = self.thema.find_exact_match(name)
+            if exact:
+                codes_of[name] = [exact[0]["code"]]
 
+        # 2. Only the other tags go to the index (tree words, then vectors).
+        not_exact = names - codes_of.keys()
+        by_meaning = self.index.find_many(not_exact)
+        for name in not_exact:
+            codes_of[name] = [item["code"] for item in by_meaning[name]]
+
+        # 3. One record per (book, tag): the book with that tag's categories.
         thema_records = []
         for record in records:
-            counts: dict[str, int] = {}     # THEMA code -> number of users
             for tag in record.tags:
-                exact = self.thema.find_exact_match(tag["name"])
-                if exact:
-                    codes = [exact[0]["code"]]
-                else:
-                    codes = [item["code"]
-                             for item in by_meaning[self.index.clean(tag["name"])]]
-                for code in codes:
-                    counts[code] = counts.get(code, 0) + tag["count"]
-
-            most_common = sorted(counts.items(), key=lambda item: -item[1])
-            new_record = copy.copy(record)
-            new_record.tags = [
-                {"name": self.thema.nodes[code]["heading"], "count": count}
-                for code, count in most_common[:self.index.max_results]
-            ]
-            thema_records.append(new_record)
+                codes = codes_of[tag["name"]]
+                if not codes:                 # no THEMA category: left out
+                    continue
+                new_record = copy.copy(record)
+                new_record.tags = [
+                    {"name": self.thema.nodes[code]["heading"], "source": tag["name"]}
+                    for code in codes
+                ]
+                thema_records.append(new_record)
+        print(f"{len(thema_records):,} records: one per (book, tag)")
 
         return thema_records
 
     def build_dataset(self, records: list[Any]) -> list[tuple[str, list[str]]]:
         """
-        Turns every book into a pair: (its description, the list of its tags).
-        For example:
+        Turns every record into a pair: (its description, the list of its tags).
+        A book with several tags gives several pairs. For example:
             ("A picture book about a dog...", ["Fiction", "Children's"])
         Books with no description or no tags are left out.
         """

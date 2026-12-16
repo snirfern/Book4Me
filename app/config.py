@@ -3,6 +3,9 @@ from pathlib import Path
 # Folders
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DATA_DIR = PROJECT_ROOT / "data"
+RAW_DIR = DATA_DIR / "raw"              # the files as downloaded, never changed
+INTERIM_DIR = DATA_DIR / "interim"      # the books after cleaning
+PROCESSED_DIR = DATA_DIR / "processed"  # the books with THEMA tags, ready for the model
 MODEL_CACHE_DIR = PROJECT_ROOT / "model_cache"
 
 # Where the data is downloaded from
@@ -16,12 +19,15 @@ GOODREADS_DATA_URL = (
 )
 
 # Where the data is saved
-THEMA_FILE = DATA_DIR / "Thema_Toxonomity.json"
-GOODREADS_FILE = DATA_DIR / "goodreads_books.json.gz"
+THEMA_FILE = RAW_DIR / "Thema_Toxonomity.json"
+GOODREADS_FILE = RAW_DIR / "goodreads_books.json.gz"
+CLEAN_BOOKS_FILE = INTERIM_DIR / "clean_books.jsonl"     # step 2: cleaned books
+THEMA_BOOKS_FILE = PROCESSED_DIR / "thema_books.jsonl"   # step 3: books with THEMA tags
+THEMA_TAGS_CSV = PROCESSED_DIR / "thema_tags.csv"        # step 3, as a table to read
 
 # Data
 SAMPLE_SIZE = 5000          # how many books are read from the file
-MAX_RECORDS = None          # how many of them get THEMA tags (None = all of them)
+MAX_RECORDS = 5000          # how many of them get THEMA tags (None = all of them)
 SEED = 42                   # makes random choices the same on every run
 
 # Matching a user's tag to a THEMA category by meaning

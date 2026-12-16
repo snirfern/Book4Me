@@ -4,6 +4,7 @@ import os
 import numpy as np
 
 from app.config import MODEL_CACHE_DIR
+from app.utils.text_utils import normalize
 
 MODEL_NAME = "sentence-transformers/all-MiniLM-L6-v2"
 
@@ -28,13 +29,26 @@ class ThemaVectorIndex:
         The result is a score: close to 1 = same meaning, close to 0 = unrelated.
 
     The vectors of all categories are built once, when this object is created.
-    Answers are remembered, so the same text is never calculated twice.
+    The vector of a text is remembered, so a text is never encoded twice.
+
+    Finding the closest categories (ANN):
+      - Comparing a text with EVERY category is slow when there are many.
+      - So the category vectors are also put in an HNSW graph (from the faiss
+        library). It links each category to its close neighbours, and a search
+        walks the graph toward the text, looking at only a small part of it.
+        This is called "approximate nearest neighbour" search (ANN).
+      - "Approximate" means it can, rarely, miss one of the true closest
+        categories. `search_width` trades speed for accuracy: higher finds
+        the true closest more often, but looks at more of the graph.
+      - With use_ann=False, or if faiss is not installed, every category is
+        compared, as before.
     """
 
     # Sets up the index and builds (or loads) the vectors of all categories.
     def __init__(self, tree, encoder=None, max_results=3, window=0.3,
                  min_score=0.3, cache_file=VECTORS_FILE,
-                 model_dir=MODEL_DIR):
+                 model_dir=MODEL_DIR, use_ann=True, links=32,
+                 build_width=200, search_width=256):
         self.tree = tree
         self.cache_file = cache_file
         self.model_dir = model_dir
@@ -46,11 +60,33 @@ class ThemaVectorIndex:
         self.codes = list(tree.nodes)
         self.code_to_id = {code: i for i, code in enumerate(self.codes)}
 
-        self.cache = {}
         self.term_vectors = {}
 
         headings = [tree.nodes[code]["heading"] for code in self.codes]
         self.vectors = self.load_or_build_vectors(headings)
+        self.ann = (self.build_ann(links, build_width, search_width)
+                    if use_ann else None)
+
+    # Puts the category vectors in an HNSW graph, for fast nearest search.
+    def build_ann(self, links, build_width, search_width):
+        if self.vectors is None:
+            return None
+        try:
+            import faiss
+        except ImportError:
+            print("faiss is not installed: comparing every category instead "
+                  "(pip install faiss-cpu)")
+            return None
+
+        # Inner product: the vectors have length 1, so it is the same score
+        # as the full comparison (cosine similarity).
+        index = faiss.IndexHNSWFlat(self.vectors.shape[1], links,
+                                    faiss.METRIC_INNER_PRODUCT)
+        index.hnsw.efConstruction = build_width
+        index.hnsw.efSearch = search_width
+        index.add(np.ascontiguousarray(self.vectors, dtype=np.float32))
+        print(f"Built ANN index of {index.ntotal:,} THEMA categories")
+        return index
 
     # Loads the text-to-vector model from the model folder (downloads it once).
     def default_encoder(self):
@@ -107,7 +143,7 @@ class ThemaVectorIndex:
 
     # Encodes many texts at once and remembers their vectors (faster than one by one).
     def prepare(self, terms):
-        terms = [t for t in dict.fromkeys(self.clean(t) for t in terms)
+        terms = [t for t in dict.fromkeys(terms)
                  if t and t not in self.term_vectors]
         if terms:
             vectors = self.encode_with_progress(terms, label="Encoding tags")
@@ -125,10 +161,6 @@ class ThemaVectorIndex:
         lengths = np.linalg.norm(vectors, axis=1, keepdims=True)
         return vectors / np.where(lengths == 0, 1, lengths)
 
-    # Lowercases a text and removes extra spaces.
-    def clean(self, term):
-        return " ".join(str(term or "").lower().split())
-
     # Lists categories with their scores, best first, with a rank number.
     def to_results(self, codes, scores):
         order = np.argsort(scores)[::-1]
@@ -145,29 +177,47 @@ class ThemaVectorIndex:
     # Scores only the given categories against the text, best first.
     def similarity(self, term, nodes):
         codes = [n["code"] if isinstance(n, dict) else n for n in nodes]
-        term = self.clean(term)
         if not term or not codes:
             return []
 
-        key = (term, tuple(codes))
-        if key not in self.cache:
-            query = self.term_vector(term)
-            rows = self.vectors[[self.code_to_id[c] for c in codes]]
-            self.cache[key] = self.to_results(codes, rows @ query)
-        return self.cache[key]
+        query = self.term_vector(term)
+        rows = self.vectors[[self.code_to_id[c] for c in codes]]
+        return self.to_results(codes, rows @ query)
 
-    # Scores all categories against the text and returns the closest top_k.
+    # Returns the closest top_k categories of each vector: (indexes, scores).
+    def search(self, queries, top_k):
+        queries = np.ascontiguousarray(queries, dtype=np.float32)
+        top_k = min(top_k, len(self.codes))
+
+        if self.ann is not None:
+            scores, best = self.ann.search(queries, top_k)
+            return best, scores
+
+        # No ANN: compare with every category.
+        all_scores = queries @ self.vectors.T
+        best = np.argsort(all_scores, axis=1)[:, ::-1][:, :top_k]
+        return best, np.take_along_axis(all_scores, best, axis=1)
+
+    # Turns one row of a search into a list of results.
+    def row_results(self, best, scores):
+        found = best >= 0                    # ANN marks missing places with -1
+        best, scores = best[found], scores[found]
+        return self.to_results([self.codes[i] for i in best], scores)
+
+    # Returns the closest top_k categories to the text.
     def nearest(self, term, top_k):
-        term = self.clean(term)
-        if not term or not self.codes:
-            return []
+        return self.nearest_many([term], top_k).get(term, [])
 
-        key = (term, top_k)
-        if key not in self.cache:
-            scores = self.vectors @ self.term_vector(term)
-            best = np.argsort(scores)[::-1][:top_k]
-            self.cache[key] = self.to_results([self.codes[i] for i in best], scores[best])
-        return self.cache[key]
+    # Finds the closest top_k categories of many texts in one search (faster).
+    # Returns {text: its results}.
+    def nearest_many(self, terms, top_k):
+        terms = [t for t in dict.fromkeys(terms) if t]
+        if not terms or not self.codes:
+            return {}
+        queries = np.vstack([self.term_vector(t) for t in terms])
+        best, scores = self.search(queries, top_k)
+        return {term: self.row_results(row_best, row_scores)
+                for term, row_best, row_scores in zip(terms, best, scores)}
 
     # Keeps results from the best one down, until one is too weak or too far from the best.
     def keep_best(self, results):
@@ -184,22 +234,40 @@ class ThemaVectorIndex:
     def match(self, term):
         return self.keep_best(self.nearest(term, self.max_results))
 
+    # Picks the one category for a text out of the categories found by words.
+    # One found: it is the match, no meaning check is needed.
+    # More found: the one closest in meaning to the text is the match.
+    def closest(self, term, nodes):
+        if len(nodes) == 1:
+            node = nodes[0]
+            return [{"rank": 1, "code": node["code"], "heading": node["heading"],
+                     "score": None}]          # None: not compared, found by words
+        return self.similarity(term, nodes)[:1]
+
     # Finds the categories of many texts: by words in the tree first, else by meaning.
+    # The texts must already be clean (data preparation cleans the tags).
     def find_many(self, terms):
-        keys = sorted({self.clean(term) for term in terms})
-        self.prepare(keys)
+        keys = sorted(set(terms))
+        in_tree = {key: self.tree.find_thema_matches(key) for key in keys}
+
+        # Only texts with no word match, or with more than one, need a vector.
+        self.prepare([key for key in keys if len(in_tree[key]) != 1])
+
+        # The texts with no word match are searched by meaning, all together.
+        by_meaning = self.nearest_many(
+            [key for key in keys if not in_tree[key]], self.max_results)
 
         found = {}
-        in_tree = 0
         for key in keys:
-            nodes = self.tree.find_thema_matches(key)
-            if nodes:
-                found[key] = self.similarity(key, nodes)[:self.max_results]
-                in_tree += 1
+            if in_tree[key]:
+                found[key] = self.closest(key, in_tree[key])
             else:
-                found[key] = self.match(key)
+                found[key] = self.keep_best(by_meaning.get(key, []))
 
-        print(f"Unique tags: {len(keys):,} | in tree: {in_tree:,} | "
+        single = sum(1 for nodes in in_tree.values() if len(nodes) == 1)
+        several = sum(1 for nodes in in_tree.values() if len(nodes) > 1)
+        print(f"Unique tags: {len(keys):,} | in tree: {single:,} single, "
+              f"{several:,} several (closest kept) | "
               f"without a match: {sum(1 for r in found.values() if not r):,}")
         return found
 
@@ -208,11 +276,11 @@ class ThemaVectorIndex:
         print(f"{len(self.codes)} categories loaded. Type a text, or 'exit'.")
         while True:
             try:
-                term = input("thema> ").strip()
+                term = normalize(input("thema> "))
             except (EOFError, KeyboardInterrupt):
                 print()
                 break
-            if term.lower() in {"exit", "quit"}:
+            if term in {"exit", "quit"}:
                 break
             if not term:
                 continue

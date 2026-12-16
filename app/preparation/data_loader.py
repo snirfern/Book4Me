@@ -14,14 +14,6 @@ last_shown = -1      # the last percent printed, so the same line is not printed
 
 
 def show_progress(block_number, block_size, total_size):
-    """
-    Draws a bar that fills up as the file arrives, on one line that keeps
-    updating:  Downloading: [########------------]  42%  (840 of 2,010 MB)
-
-    urllib calls this after every small piece it receives, which is far too
-    often for a file of a few GB, so the line is redrawn only when the whole
-    percent changes.
-    """
     global last_shown
 
     received = block_number * block_size

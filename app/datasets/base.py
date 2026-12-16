@@ -8,10 +8,6 @@ class BaseDataset(ABC):
         """Convert one raw row into this dataset's own record."""
 
     @abstractmethod
-    def clean(self, records: list) -> list:
-        """Clean and normalize records, return the ones to keep."""
-
-    @abstractmethod
     def frequencies(self, records: list) -> dict:
         """Return {name: pandas Series} of whatever this dataset wants profiled."""
 

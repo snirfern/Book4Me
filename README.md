@@ -75,7 +75,8 @@ Code: `app/preparation/data_loader.py`
 Each line becomes a `BookRecord`. We keep only 4 fields. Tags are cleaned:
 - Lowercase, with punctuation turned into spaces (`"contemporary-fiction"` → `"contemporary fiction"`).
 - Tags that become the same name are merged and their counts added together.
-- Tags that are only numbers, or used fewer than 2 times, are dropped.
+- Tags that are only numbers, or given by fewer than 2 users (`min_count`), are dropped. One user's tag is not enough to learn from.
+- After this filter the count is not needed anymore, so each tag keeps only its name.
 - Books left with no tags are dropped.
 
 ```python
@@ -83,14 +84,14 @@ BookRecord(
     isbn="9780743509985",
     title="Good Harbor",
     description="Anita Diamant's international bestseller ...",
-    tags=[{"name": "to read", "count": 2634},
-          {"name": "fiction", "count": 160},
-          {"name": "contemporary fiction", "count": 25},
-          {"name": "chick lit", "count": 17}, ...]
+    tags=[{"name": "to read"},
+          {"name": "fiction"},
+          {"name": "contemporary fiction"},
+          {"name": "chick lit"}, ...]
 )
 ```
 
-**Size:** 5,000 books in, about 4,650 books out.
+**Size:** 5,000 books in, 4,647 books out. Saved to `data/interim/clean_books.jsonl`.
 
 Code: `app/datasets/goodreads.py`, `app/utils/text_utils.py`
 
@@ -123,7 +124,8 @@ THEMA is loaded once, and two structures are built over the same 9,448 categorie
 
 **② The vector tree: find the closest official category by meaning.**
 - The sentence model `all-MiniLM-L6-v2` turns every THEMA heading into a vector of 384 numbers. Texts with a similar meaning get similar vectors.
-- A user tag is turned into a vector the same way and compared with every category (cosine similarity, from 0 = unrelated to 1 = same meaning).
+- A user tag is turned into a vector the same way and compared with the categories (cosine similarity, from 0 = unrelated to 1 = same meaning).
+- To find the closest categories fast, the vectors are also put in an **ANN** index (HNSW graph, from the `faiss` library). A search walks the graph toward the tag and looks at only a small part of the 9,448 categories. If `faiss` is not installed, the tag is compared with every category instead (one matrix multiplication), with the same results.
 - It finds categories that tree ① can't, like `"contemporary fiction"` → `FBA` (0.82). Its answers are still nodes of tree ①, because each vector belongs to a THEMA code.
 - Its weakness: it can be confidently wrong (for example *Songbooks* and *Chickasaw* for "best friends forever"). That's why we use the word tree first, and use meaning only when words fail.
 
@@ -133,34 +135,53 @@ THEMA is loaded once, and two structures are built over the same 9,448 categorie
 
 Each tag goes through these steps, and stops at the first one that works:
 
-1. **Exact heading** (tree ①): the tag is a full heading → that category. `"fiction"` → `F Fiction`.
-2. **Concept in the tree** (tree ① picks, tree ② ranks): the tag is a concept of one or more categories → those categories, ranked by meaning, top 3.
-3. **By meaning only** (tree ②): compare with all 9,448 categories and take the closest 3, but keep a match only if:
+1. **Exact heading** (tree ①): the tag is a full heading → that category. `"fiction"` → `F Fiction`. The vectors are not used.
+2. **Concept in the tree** (tree ①): the tag is a concept of some categories:
+   - one category → that category.
+   - several → the one closest to the tag in meaning (tree ② picks one).
+3. **By meaning only** (tree ②): find the closest 3 of all 9,448 categories (ANN), but keep a match only if:
    - its score is **≥ 0.70** (`SEMANTIC_THRESHOLD`), and
    - it's within 30% of the best score (so weak runners-up are dropped).
 4. **Nothing found:** the tag is dropped (`"to read"`, `"owned"`).
 
-What happened to the *Good Harbor* tags:
+What happened to some of the *Good Harbor* tags (from a real run):
 
-| User tag | Count | Result |
-|---|---:|---|
-| `to read` | 2634 | no match, dropped (it isn't a subject) |
-| `fiction` | 160 | exact match → **[Fiction](https://ns.editeur.org/thema/en/F)** (`F`) |
-| `contemporary fiction` | 25 | by meaning → **[Modern and contemporary fiction](https://ns.editeur.org/thema/en/FBA)** (`FBA`, 0.82), **[Contemporary lifestyle fiction](https://ns.editeur.org/thema/en/FQ)** (`FQ`, 0.79), Fiction (0.77) |
-| `chick lit`, `friendship`, `book club` | … | no match above 0.70, dropped |
+| User tag | Result |
+|---|---|
+| `to read` | no match, dropped (it isn't a subject) |
+| `fiction` | exact heading → **[Fiction](https://ns.editeur.org/thema/en/F)** (`F`) |
+| `historical fiction` | exact heading → **Historical fiction** |
+| `contemporary fiction` | by meaning → **[Modern and contemporary fiction](https://ns.editeur.org/thema/en/FBA)** (`FBA`), **[Contemporary lifestyle fiction](https://ns.editeur.org/thema/en/FQ)** (`FQ`), Fiction |
+| `jewish` | by meaning → Judaism, Jewish philosophy, Orthodox Judaism |
+| `audio book` | by meaning → Songbooks ← a bad match |
+| `adult fiction` | by meaning → Children's / Teenage fiction ← a bad match |
 
-The counts behind each category are added up, and the book keeps its **top 3** categories (`MAX_TAGS`).
-The result is saved to `data/thema_tags.csv`:
+### One record for every tag of a book
+
+Different users tag the same book differently, and every tag is a fair view of the book.
+So the book is **not** squeezed into one list. Every (book, tag) becomes its own record, with the THEMA categories of that one tag.
+A book with 20 matched tags appears 20 times. Tags with no category are left out.
+
+```python
+BookRecord(title="Good Harbor", tags=[{"name": "Fiction", "source": "fiction"}])
+BookRecord(title="Good Harbor", tags=[{"name": "Modern and contemporary fiction: literary and general",
+                                       "source": "contemporary fiction"},
+                                      {"name": "Contemporary lifestyle fiction", "source": "contemporary fiction"},
+                                      {"name": "Fiction", "source": "contemporary fiction"}])
+```
+
+`source` keeps the tag the user wrote. The records are saved to `data/processed/thema_books.jsonl`, and as a table to `data/processed/thema_tags.csv`:
 
 ```
-title,n,tags
-Good Harbor,3,Fiction | Modern and contemporary fiction: literary and general | Contemporary lifestyle fiction
-The Unschooled Wizard (Sun Wolf and Starhawk, #1-2),2,Fantasy | Fiction
-W.C. Fields: A Life on Film,0,
-Best Friends Forever,3,Fiction | Songbooks | Chickasaw     ← a bad match: noise from matching by meaning
+title,tag,n,tags
+Good Harbor,fiction,1,Fiction
+Good Harbor,contemporary fiction,3,Modern and contemporary fiction: literary and general | Contemporary lifestyle fiction | Fiction
+Good Harbor,jewish,3,Judaism | Jewish philosophy | Orthodox Judaism
+Good Harbor,audio book,1,Songbooks     ← a bad match: noise from matching by meaning
 ```
 
-**Size:** of 4,647 books, 2,996 got 3 tags, 222 got 2, 328 got 1, and 1,101 got none.
+**Size:** the 4,647 books gave **49,089 records**, from 3,520 books (1,127 books got no category at all).
+Of 15,521 different tags, 3,935 got a category. 30,199 records have 1 category, 6,790 have 2 and 12,100 have 3.
 
 Code: `app/Thema/thema_tree.py`, `app/Thema/thema_vector_index.py`
 
@@ -170,32 +191,32 @@ Turning text into vectors and downloading files are the slowest parts of a run. 
 
 | What | Saved where | First run | Next runs |
 |---|---|---|---|
-| THEMA and Goodreads files | `data/` | Downloaded (Goodreads is about 2 GB) | The file exists, so the download is skipped |
+| THEMA and Goodreads files | `data/raw/` | Downloaded (Goodreads is about 2 GB) | The file exists, so the download is skipped |
 | Sentence model (`all-MiniLM-L6-v2`) | `model_cache/all-MiniLM-L6-v2/` | Downloaded from Hugging Face | Loaded from disk, no internet needed |
 | **Vectors of all 9,448 THEMA headings** | `app/Thema/thema_vectors.npz` | Encoded and saved (about 14 MB) | Loaded instantly, with no encoding |
 | Vectors of user tags | Memory (`term_vectors`) | Each **unique** tag is encoded once, in batches of 256 | Reused for every book that has the same tag |
-| Match results | Memory (`cache`) | Computed once per tag | The same tag on another book uses the saved answer |
 | Trained tagger | `model_cache/bart-base-booksum-thema/` | Downloaded, trained and saved | Loaded from the folder instead of the original model |
 
 How the code makes sure a cache is safe to use:
 - **THEMA vectors carry a fingerprint:** an MD5 hash of all the headings is saved next to the vectors. If THEMA changes (for example a new version with new headings), the fingerprint doesn't match, so the vectors are rebuilt automatically.
-- **Unique tags first:** thousands of books share tags like `fiction`. `find_many()` collects the unique tags from all books and encodes them in one batch, instead of once per book.
+- **Unique tags first:** thousands of books share tags like `fiction`. `build_records()` collects the unique tags from all books, and `find_many()` encodes and searches them all in one batch, so every tag is matched once, not once per book. That is why match results don't need to be saved.
 - **Half-saved folders are ignored:** a model folder is used only if its main file is there (`modules.json` or `config.json`). A download that stopped half way doesn't break the next run.
 
 To force a rebuild, delete the file or folder. For example, delete `thema_vectors.npz` to encode THEMA again, or `model_cache/bart-base-booksum-thema/` to train from the original model.
 
 ## Stage 4: Build examples
 
-Each book becomes a pair: **(description, list of THEMA tags)**. Books with no description or no tags are skipped.
+Each record becomes a pair: **(description, list of THEMA tags)**. A book with several tags gives several pairs. Records with no description are skipped.
 
 ```python
-("Anita Diamant's international bestseller \"The Red Tent\" brilliantly re-created ...",
- ["Fiction",
-  "Modern and contemporary fiction: literary and general",
-  "Contemporary lifestyle fiction"])
+("Anita Diamant's international bestseller ...", ["Fiction"])
+("Anita Diamant's international bestseller ...",
+ ["Modern and contemporary fiction: literary and general",
+  "Contemporary lifestyle fiction",
+  "Fiction"])
 ```
 
-**Size:** at most about 3,500 examples, since the 1,101 books with no tags are skipped.
+**Size:** 45,839 examples (the 49,089 records minus those with no description).
 
 Code: `build_dataset()` in `app/preparation/goodreads_data_preparation.py`
 
@@ -209,7 +230,7 @@ Code: `build_dataset()` in `app/preparation/goodreads_data_preparation.py`
 |---|---|
 | **Type** | Multi-label classification, done as **text generation** (seq2seq) |
 | **Input (X)** | Book description |
-| **Output (y)** | 1–3 THEMA headings |
+| **Output (y)** | 1–3 THEMA headings (the categories of one user tag) |
 | **Labels from** | Our own mapping in Part 1 (weak labels, not checked by people) |
 | **Model** | BART encoder-decoder, `KamilAin/bart-base-booksum` (already trained on book text) |
 
@@ -235,10 +256,12 @@ That way it can use the meaning of the words in the headings.
 
 ## Step 1: Split
 
-`app/utils/data_utils.py`: the examples are shuffled and split **80 / 10 / 10**.
+`app/data_exploration/data_utils.py`: the examples are shuffled and split **80 / 10 / 10**.
 - **Train:** the model learns from these.
 - **Validation:** checked after each epoch, to see whether the model is still improving or starting to memorize.
 - **Test:** used only once, at the end, for the final score.
+
+⚠️ The split is by example, and one book now gives many examples. The same description can end up in both train and test, which makes the test score look better than it is. Splitting by book would fix this.
 
 ## Step 2: Turn text into numbers (tokenize)
 
@@ -300,7 +323,8 @@ Example: correct = `[Fiction, Fantasy]`, predicted = `[Fiction, Romance]`
 
 ## Known limits
 
-- **Noisy labels:** the labels come from automatic matching, so some are wrong (for example *Songbooks* and *Chickasaw* for *Best Friends Forever*). The model learns these mistakes too.
+- **Noisy labels:** the labels come from automatic matching, so some are wrong. For example `audio book` → *Songbooks*, `adult fiction` → *Children's / Teenage fiction*, `chicklit` → *Chickasaw*, `books` → *Baby books*. The model learns these mistakes too.
+- **Same input, different answers:** every tag of a book is its own example, so the model sees the same description with different targets. It learns which categories are likely for a book, not one single answer.
 - **Common tags dominate:** broad tags like *Fiction* appear on most books, so the model can score well just by guessing them.
 - **Small data:** a few thousand books on CPU. This is enough to test the pipeline, but not enough for a strong model.
 
@@ -310,15 +334,17 @@ Example: correct = `[Fiction, Fantasy]`, predicted = `[Fiction, Romance]`
 
 ```
 app/
-  main.py            runs all the stages
+  main.py            runs all the stages, and the interactive searches
   config.py          all settings in one place
-  preparation/       download, load and prepare data
+  preparation/       download, load, clean and tag the books (one method per step)
   datasets/          Goodreads record and cleaning
-  data_exploration/  stats, charts and CSV report
-  Thema/             THEMA tree and meaning-based search
+  data_exploration/  stats, charts, the tags table, and file helpers (save, split)
+  Thema/             THEMA tree (words) and vector index with ANN (meaning)
   models/            base model and BART tagger
-  utils/             data split and text helpers
-data/                downloaded files and thema_tags.csv (not in git)
+  utils/             text helpers
+data/raw/            downloaded files, never changed (not in git)
+data/interim/        the books after cleaning (not in git)
+data/processed/      the books with THEMA tags and thema_tags.csv (not in git)
 models/, model_cache/  sentence model and trained tagger (not in git)
 ```
 
@@ -334,6 +360,26 @@ pip install -r requirements.txt
 python -m app.main
 ```
 
+`main()` runs every step once and passes its output to the next one:
+
+```python
+records  = preparation.load_records()          # 1. read the books        (data/raw)
+records  = preparation.clean_records(records)  # 2. clean them            → data/interim/clean_books.jsonl
+records  = preparation.build_records(records)  # 3. THEMA, one per tag    → data/processed/thema_books.jsonl
+examples = preparation.build_dataset(records)  # 4. (description, tags)
+```
+
+It also prints 5 records and 20 random ones, and saves `data/processed/thema_tags.csv`.
+
+**Try the matching by hand:**
+
+```powershell
+python -m app.main search   # by meaning (vectors): type a tag, see its THEMA categories and scores
+python -m app.main tree     # by words (THEMA tree): type a tag, see every category that has it
+```
+
+Type `exit` to stop. In a notebook, call `search()` or `tree_search()` from `app.main` instead.
+
 For a quick try, run with smaller numbers:
 
 ```powershell
@@ -345,8 +391,9 @@ python -c "from app.main import main; main(sample_size=200, epochs=1)"
 | Setting | Default | Meaning |
 |---|---|---|
 | `SAMPLE_SIZE` | 5000 | Books read from Goodreads |
+| `MAX_RECORDS` | 5000 | How many of them get THEMA tags (None = all) |
 | `SEMANTIC_THRESHOLD` | 0.70 | How close in meaning a tag must be to a THEMA category |
-| `MAX_TAGS` | 3 | Maximum number of THEMA tags per book |
+| `MAX_TAGS` | 3 | Maximum number of THEMA categories for one user tag |
 | `TAGGER_MODEL` | `KamilAin/bart-base-booksum` | Model to train |
 | `EPOCHS` | 3 | Number of training passes |
 | `TRAIN_LIMIT` | None | Limit the number of training books (None = use all) |

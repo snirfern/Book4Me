@@ -7,11 +7,16 @@ from app.preparation.data_loader import download_thema
 
 
 class ThemaTree:
+    """
+    The THEMA categories, searchable by text.
+    A node is one category: {"code": "FMB", "heading": "Epic fantasy / high fantasy"}.
+    A concept is a part of a heading between "/": "epic fantasy", "high fantasy".
+    """
 
     def __init__(self):
         self.nodes = {}                          # code -> node
-        self.inverted_index = defaultdict(set)   # concept -> codes holding it
-        self.exact_index = defaultdict(set)      # whole heading -> codes with it
+        self.inverted_index = defaultdict(set)   # concept -> codes  ("high fantasy" -> {"FMB"})
+        self.exact_index = defaultdict(set)      # whole heading -> codes
 
         thema_file = download_thema(THEMA_FILE)
         self.load_thema(thema_file)
@@ -20,28 +25,17 @@ class ThemaTree:
     # Text
     # --------------------------------
 
+    # Lower-case words only: "Sci-Fi!" -> ["sci", "fi"]
     def tokenize(self, text):
         return re.findall(r"[a-z0-9]+", str(text or "").lower())
 
+    # The text as a search key: "Manga: Kodomo (kids)" -> "manga kodomo kids"
     def heading_key(self, text):
-        """The words of a text: 'Manga: Kodomo (kids)' -> 'manga kodomo kids'."""
         return " ".join(self.tokenize(text))
 
+    # Splits a heading on "/" only:
+    # "Epic fantasy / high fantasy" -> ["epic fantasy", "high fantasy"]
     def concepts(self, heading):
-        """
-        Split a heading into the concepts it holds, on the slashes.
-
-        Nothing is thrown away: with no slash the heading is one concept, as
-        it is written.
-
-            "Fiction / Literature / Comics / Graphic novels: narrative themes"
-                -> fiction | literature | comics
-                   | graphic novels narrative themes
-            "Manga: bara (gay manga / gei komi)"
-                -> manga bara gay manga | gei komi
-            "Narrative theme: books and the world of books"
-                -> narrative theme books and the world of books
-        """
         result = []
 
         for part in str(heading or "").split("/"):
@@ -55,6 +49,7 @@ class ThemaTree:
     # Load and build
     # --------------------------------
 
+    # Reads the THEMA json file and builds the nodes and the indexes.
     def load_thema(self, file_path):
         with open(file_path, "r", encoding="utf-8") as file:
             raw = json.load(file)
@@ -65,6 +60,7 @@ class ThemaTree:
         self.build_nodes(raw)
         self.build_indexes()
 
+    # One node per THEMA entry: code, heading and its concepts.
     def build_nodes(self, entries):
         for item in entries:
             code = str(item["CodeValue"]).strip()
@@ -76,16 +72,9 @@ class ThemaTree:
                 "concepts": self.concepts(heading),
             }
 
+    # Fills exact_index with whole headings, and inverted_index with every
+    # concept and the whole heading.
     def build_indexes(self):
-        """
-            inverted_index  one concept       -> the nodes that hold it
-            exact_index     the whole heading -> the nodes with that heading
-
-        The whole heading goes into inverted_index as well, so searching the
-        heading as it is written finds the node: "Narrative theme: books and
-        the world of books" holds the concept "books and the world of books",
-        and the heading itself is a way to ask for that node too.
-        """
         for node in self.nodes.values():
             key = self.heading_key(node["heading"])
 
@@ -99,32 +88,22 @@ class ThemaTree:
     # Search
     # --------------------------------
 
+    # Nodes that have the term as a whole concept: "high fantasy" -> [FMB].
+    # "fantasy" -> [FM] only, not FMB ("fantasy" is just a word there).
     def find_thema_matches(self, term):
-        """
-        Return the nodes that hold the term as one of their concepts.
-
-        The term has to be a whole concept, not a word inside one: "manga" is
-        a concept of "Graphic novels, Comic books, Manga, Cartoons", while
-        "Graphic novel and manga artwork" is one concept of its own and only
-        mentions manga, so it is not a match. Returns [] when no node holds it.
-        """
         return [
             self.nodes[code]
             for code in sorted(self.inverted_index.get(self.heading_key(term), ()))
         ]
 
+    # Nodes whose whole heading is the term: "high fantasy" -> [].
     def find_exact_match(self, term):
-        """
-        Return the nodes whose WHOLE heading is the term.
-
-        The whole heading is the name of the node, commas included, so no node
-        is called just "manga". Returns [] when no heading is the term.
-        """
         return [
             self.nodes[code]
             for code in sorted(self.exact_index.get(self.heading_key(term), ()))
         ]
 
+    # Keeps the rows of tags_df whose "tag" matches a concept.
     def filter_tags_by_thema(self, tags_df):
         result = tags_df.copy()
         result["thema_matches"] = result["tag"].apply(self.find_thema_matches)
@@ -132,6 +111,7 @@ class ThemaTree:
         print(f"Matched {len(result)} of {len(tags_df)} tags")
         return result.reset_index(drop=True)
 
+    # Type a term, see its matching nodes. "exit" to stop.
     def interactive_search(self):
         print("Enter a search term, or 'exit' to quit.")
         while True:
