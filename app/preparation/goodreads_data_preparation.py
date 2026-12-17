@@ -103,12 +103,12 @@ class GoodreadsDataPreparation(BaseDataPreparation):
           - found in none: the closest categories by meaning (vector index),
             above the threshold
 
-        It runs in 3 steps:
-          1. Every tag name of all the books that is exactly a THEMA heading
-             gets its code (the vector index is not used).
-          2. All the other tag names are sent to the index together, which
-             finds their codes by words in the tree, else by meaning.
-          3. Every (book, tag) becomes a record whose tags are the headings of
+        It runs in 4 steps:
+          1. Every tag name that is exactly a THEMA heading gets its code.
+          2. Every other tag name found by words in the tree gets that code
+             (several found: the closest in meaning).
+          3. The rest are sent to the vector index together, by meaning.
+          4. Every (book, tag) becomes a record whose tags are the headings of
              that tag's codes. "source" keeps the tag the user wrote.
 
         Example:
@@ -119,11 +119,11 @@ class GoodreadsDataPreparation(BaseDataPreparation):
 
             1.    "fantasy" is exactly the heading "Fantasy":
                   codes_of = {"fantasy": ["FM"]}
-            2.    "high fantasy" and "to read" go to the index:
-                  codes_of = {"fantasy":      ["FM"],
-                              "high fantasy": ["FMB"],   # a "/" part of FMB's heading
-                              "to read":      []}        # nothing close enough
-            3.    one record per tag that has codes:
+            2.    "high fantasy" is a "/" part of FMB's heading:
+                  codes_of = {"fantasy": ["FM"], "high fantasy": ["FMB"]}
+            3.    "to read" goes to the vector index, nothing close enough:
+                  codes_of = {..., "to read": []}
+            4.    one record per tag that has codes:
 
             Out:  BookRecord(title="The Hobbit",
                              tags=[{"name": "Fantasy", "source": "fantasy"}])
@@ -143,13 +143,28 @@ class GoodreadsDataPreparation(BaseDataPreparation):
             if exact:
                 codes_of[name] = [exact[0]["code"]]
 
-        # 2. Only the other tags go to the index (tree words, then vectors).
-        not_exact = names - codes_of.keys()
-        by_meaning = self.index.find_many(not_exact)
-        for name in not_exact:
-            codes_of[name] = [item["code"] for item in by_meaning[name]]
+        # 2. Words in the THEMA tree: "high fantasy" -> [FMB]. When the words lead
+        # to several categories, the one closest in meaning is kept.
+        several = {}
+        for name in names - codes_of.keys():
+            in_tree = [node["code"] for node in self.thema.find_thema_matches(name)]
+            if len(in_tree) == 1:
+                codes_of[name] = in_tree
+            elif in_tree:
+                several[name] = in_tree
+        for name, code in self.index.closest(several).items():
+            codes_of[name] = [code]
 
-        # 3. One record per (book, tag): the book with that tag's categories.
+        # 3. The rest are searched by meaning (vectors + ANN).
+        rest = names - codes_of.keys()
+        by_meaning = self.index.find_many(rest)
+        for name in rest:
+            codes_of[name] = [item["code"] for item in by_meaning[name]]
+        print(f"Unique tags: {len(names):,} | by words: {len(names) - len(rest):,} | "
+              f"by meaning: {len(rest):,} | without a match: "
+              f"{sum(1 for codes in codes_of.values() if not codes):,}")
+
+        # 4. One record per (book, tag): the book with that tag's categories.
         thema_records = []
         for record in records:
             for tag in record.tags:

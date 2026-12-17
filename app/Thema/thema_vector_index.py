@@ -17,39 +17,27 @@ MODEL_DIR = str(MODEL_CACHE_DIR / "all-MiniLM-L6-v2")
 
 class ThemaVectorIndex:
     """
-    Finds which THEMA categories a piece of text is about, by MEANING
-    (not by exact words), and returns them ranked by similarity.
+    Finds the THEMA categories closest in MEANING to a text (not by its words).
 
-    How it works, in plain words:
-      - Every category in the tree has a name (its heading).
-      - A computer model turns each name into a list of numbers that describes
-        its meaning. This list is called a "vector". Two texts with a similar
-        meaning get similar vectors.
-      - To compare a user's text with a category, we compare their two vectors.
-        The result is a score: close to 1 = same meaning, close to 0 = unrelated.
-
-    The vectors of all categories are built once, when this object is created.
-    The vector of a text is remembered, so a text is never encoded twice.
+      - A model turns every category heading into a "vector": a list of numbers
+        that describes its meaning. Similar meanings get similar vectors.
+      - A text is turned into a vector the same way and compared with them.
+        The score is close to 1 for the same meaning, close to 0 for unrelated.
+      - The category vectors are built once and saved to a file.
 
     Finding the closest categories (ANN):
-      - Comparing a text with EVERY category is slow when there are many.
-      - So the category vectors are also put in an HNSW graph (from the faiss
-        library). It links each category to its close neighbours, and a search
-        walks the graph toward the text, looking at only a small part of it.
-        This is called "approximate nearest neighbour" search (ANN).
-      - "Approximate" means it can, rarely, miss one of the true closest
-        categories. `search_width` trades speed for accuracy: higher finds
-        the true closest more often, but looks at more of the graph.
-      - With use_ann=False, or if faiss is not installed, every category is
-        compared, as before.
+      - The category vectors are put in an HNSW graph (faiss library). A search
+        walks the graph toward the text and looks at only a small part of it:
+        "approximate nearest neighbour" search (ANN). `search_width` trades
+        speed for accuracy.
+      - With use_ann=False, or if faiss is not installed, every category is compared.
     """
 
-    # Sets up the index and builds (or loads) the vectors of all categories.
+    # Builds (or loads) the vectors of all THEMA categories, and the ANN graph.
     def __init__(self, tree, encoder=None, max_results=3, window=0.3,
                  min_score=0.3, cache_file=VECTORS_FILE,
                  model_dir=MODEL_DIR, use_ann=True, links=32,
                  build_width=200, search_width=256):
-        self.tree = tree
         self.cache_file = cache_file
         self.model_dir = model_dir
         self.encoder = encoder or self.default_encoder()
@@ -58,12 +46,9 @@ class ThemaVectorIndex:
         self.min_score = min_score
 
         self.codes = list(tree.nodes)
+        self.headings = [tree.nodes[code]["heading"] for code in self.codes]
         self.code_to_id = {code: i for i, code in enumerate(self.codes)}
-
-        self.term_vectors = {}
-
-        headings = [tree.nodes[code]["heading"] for code in self.codes]
-        self.vectors = self.load_or_build_vectors(headings)
+        self.vectors = self.load_or_build_vectors(self.headings)
         self.ann = (self.build_ann(links, build_width, search_width)
                     if use_ann else None)
 
@@ -124,65 +109,28 @@ class ThemaVectorIndex:
                 print(f"Loaded saved THEMA vectors from {self.cache_file}")
                 return saved["vectors"]
 
-        vectors = self.encode_with_progress(headings, label="Encoding THEMA")
+        vectors = self.encode(headings, label="Encoding THEMA")
 
         if self.cache_file:
             np.savez(self.cache_file, vectors=vectors, fingerprint=fingerprint)
 
         return vectors
 
-    # Turns texts into vectors in batches and prints the percent done.
-    def encode_with_progress(self, texts, batch_size=256, label="Encoding"):
+    # Turns texts into vectors of length 1, in batches, printing the percent done
+    # when a label is given.
+    def encode(self, texts, label=None, batch_size=256):
         parts = []
         for start in range(0, len(texts), batch_size):
-            parts.append(self.encode(texts[start:start + batch_size]))
-            done = min(start + batch_size, len(texts))
-            print(f"\r{label}: {done / len(texts) * 100:5.1f}%", end="", flush=True)
-        print()
-        return np.vstack(parts)
-
-    # Encodes many texts at once and remembers their vectors (faster than one by one).
-    def prepare(self, terms):
-        terms = [t for t in dict.fromkeys(terms)
-                 if t and t not in self.term_vectors]
-        if terms:
-            vectors = self.encode_with_progress(terms, label="Encoding tags")
-            self.term_vectors.update(zip(terms, vectors))
-
-    # Returns the vector of a text, encoding it only if it is not remembered yet.
-    def term_vector(self, term):
-        if term not in self.term_vectors:
-            self.term_vectors[term] = self.encode([term])[0]
-        return self.term_vectors[term]
-
-    # Turns texts into vectors of length 1, so similarity is a simple multiplication.
-    def encode(self, texts):
-        vectors = np.asarray(self.encoder(list(texts)), dtype=np.float32)
+            parts.append(np.asarray(self.encoder(list(texts[start:start + batch_size])),
+                                    dtype=np.float32))
+            if label:
+                done = min(start + batch_size, len(texts))
+                print(f"\r{label}: {done / len(texts) * 100:5.1f}%", end="", flush=True)
+        if label:
+            print()
+        vectors = np.vstack(parts)
         lengths = np.linalg.norm(vectors, axis=1, keepdims=True)
         return vectors / np.where(lengths == 0, 1, lengths)
-
-    # Lists categories with their scores, best first, with a rank number.
-    def to_results(self, codes, scores):
-        order = np.argsort(scores)[::-1]
-        return [
-            {
-                "rank": rank,
-                "code": codes[i],
-                "heading": self.tree.nodes[codes[i]]["heading"],
-                "score": round(float(scores[i]), 3),
-            }
-            for rank, i in enumerate(order, start=1)
-        ]
-
-    # Scores only the given categories against the text, best first.
-    def similarity(self, term, nodes):
-        codes = [n["code"] if isinstance(n, dict) else n for n in nodes]
-        if not term or not codes:
-            return []
-
-        query = self.term_vector(term)
-        rows = self.vectors[[self.code_to_id[c] for c in codes]]
-        return self.to_results(codes, rows @ query)
 
     # Returns the closest top_k categories of each vector: (indexes, scores).
     def search(self, queries, top_k):
@@ -203,27 +151,6 @@ class ThemaVectorIndex:
             scores.append(np.take_along_axis(chunk, best, axis=1))
         return np.vstack(bests), np.vstack(scores)
 
-    # Turns one row of a search into a list of results.
-    def row_results(self, best, scores):
-        found = best >= 0                    # ANN marks missing places with -1
-        best, scores = best[found], scores[found]
-        return self.to_results([self.codes[i] for i in best], scores)
-
-    # Returns the closest top_k categories to the text.
-    def nearest(self, term, top_k):
-        return self.nearest_many([term], top_k).get(term, [])
-
-    # Finds the closest top_k categories of many texts in one search (faster).
-    # Returns {text: its results}.
-    def nearest_many(self, terms, top_k):
-        terms = [t for t in dict.fromkeys(terms) if t]
-        if not terms or not self.codes:
-            return {}
-        queries = np.vstack([self.term_vector(t) for t in terms])
-        best, scores = self.search(queries, top_k)
-        return {term: self.row_results(row_best, row_scores)
-                for term, row_best, row_scores in zip(terms, best, scores)}
-
     # Keeps results from the best one down, until one is too weak or too far from the best.
     def keep_best(self, results):
         kept = []
@@ -235,48 +162,46 @@ class ThemaVectorIndex:
             kept.append(item)
         return kept
 
-    # Returns the categories closest in meaning to the text, at most max_results.
-    def match(self, term):
-        return self.keep_best(self.nearest(term, self.max_results))
+    # Finds the categories closest in meaning to each text, at most max_results, that pass keep_best. Returns {text:
+    # [{"code", "heading", "score"}, ...]}. Gets batch of terms , it collects all distinguished tags and sends them
+    # together and stores those on found, which uses kind of cache mechanizem , than iterates entire books list again
+    # and pulls current records tag from this cache this cache stores the new terms based on code of the tag in Thema
+    # tree.
+    def find_many(self, terms, label="Encoding tags"):
+        terms = sorted({term for term in terms if term})
+        if not terms or self.vectors is None:
+            return {term: [] for term in terms}
 
-    # Picks the one category for a text out of the categories found by words.
-    # One found: it is the match, no meaning check is needed.
-    # More found: the one closest in meaning to the text is the match.
-    def closest(self, term, nodes):
-        if len(nodes) == 1:
-            node = nodes[0]
-            return [{"rank": 1, "code": node["code"], "heading": node["heading"],
-                     "score": None}]          # None: not compared, found by words
-        return self.similarity(term, nodes)[:1]
-
-    # Finds the categories of many texts: by words in the tree first, else by meaning.
-    # The texts must already be clean (data preparation cleans the tags).
-    def find_many(self, terms):
-        keys = sorted(set(terms))
-        in_tree = {key: self.tree.find_thema_matches(key) for key in keys}
-
-        # Only texts with no word match, or with more than one, need a vector.
-        self.prepare([key for key in keys if len(in_tree[key]) != 1])
-
-        # The texts with no word match are searched by meaning, all together.
-        by_meaning = self.nearest_many(
-            [key for key in keys if not in_tree[key]], self.max_results)
-
+        best, scores = self.search(self.encode(terms, label=label), self.max_results)
         found = {}
-        for key in keys:
-            if in_tree[key]:
-                found[key] = self.closest(key, in_tree[key])
-            else:
-                found[key] = self.keep_best(by_meaning.get(key, []))
-
-        single = sum(1 for nodes in in_tree.values() if len(nodes) == 1)
-        several = sum(1 for nodes in in_tree.values() if len(nodes) > 1)
-        print(f"Unique tags: {len(keys):,} | in tree: {single:,} single, "
-              f"{several:,} several (closest kept) | "
-              f"without a match: {sum(1 for r in found.values() if not r):,}")
+        for term, row_best, row_scores in zip(terms, best, scores):
+            results = [{"code": self.codes[i], "heading": self.headings[i],
+                        "score": round(float(score), 3)}
+                       for i, score in zip(row_best, row_scores)
+                       if i >= 0]                 # ANN marks missing places with -1
+            found[term] = self.keep_best(results)
         return found
 
-    # Lets you type a text and see its matching categories. Type 'exit' to stop.
+    # The tree matches a tag to a "/" part of a heading, and one part can be in several headings. This picks the one
+    # closest in meaning, by the same vector multiplication as the ANN, with two differences: - it compares only with
+    # the categories the tree found, not all 9,448 - it keeps the best one even below the threshold (the tree already
+    # matched it) "drama" -> tree: DDA "Classic plays / drama" 0.60, DDC "Modern and contemporary plays / drama" 0.40
+    # -> closest: DDA        (the ANN alone: nothing, as 0.60 < 0.70) {text: [codes]} -> {text: code} the difference
+    # between this search and regular search is that it checks only , form example 5 terms it found, in this search
+    # we make dot product against only the 5 terms to see who has to match while  in regular tag we need to check
+    # against all the tree hence we use ann to shortcut the process
+    def closest(self, candidates):
+        terms = list(candidates)
+        if not terms:
+            return {}
+        picked = {}
+        for term, query in zip(terms, self.encode(terms)):
+            codes = candidates[term]
+            scores = self.vectors[[self.code_to_id[code] for code in codes]] @ query
+            picked[term] = codes[int(np.argsort(scores)[::-1][0])]
+        return picked
+
+    # Lets you type a text and see its closest categories. Type 'exit' to stop.
     def interactive_search(self):
         print(f"{len(self.codes)} categories loaded. Type a text, or 'exit'.")
         while True:
@@ -290,11 +215,11 @@ class ThemaVectorIndex:
             if not term:
                 continue
 
-            results = self.match(term)
+            results = self.find_many([term], label=None)[term]
             if not results:
                 print("No results\n")
                 continue
 
-            for item in results:
-                print(f"  {item['rank']}. {item['code']:8} {item['heading'][:45]:45} {item['score']:>6}")
+            for rank, item in enumerate(results, start=1):
+                print(f"  {rank}. {item['code']:8} {item['heading'][:45]:45} {item['score']:>6}")
             print()
